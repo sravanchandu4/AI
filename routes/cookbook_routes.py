@@ -1516,6 +1516,21 @@ def setup_cookbook_routes() -> APIRouter:
                 # ollama is found (otherwise macOS falls back to a slow source build).
                 # /opt/homebrew = Apple Silicon, /usr/local = Intel; harmless on Linux.
                 runner_lines.append('export PATH="$HOME/.local/bin:$HOME/bin:$HOME/llama.cpp/build/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"')
+                runner_lines.append('_odysseus_cuda_requested() { case "${ODYSSEUS_LLAMA_CPP_CUDA:-}" in ON|on|1|true|TRUE|yes|YES) return 0 ;; *) return 1 ;; esac; }')
+                runner_lines.append('if _odysseus_cuda_requested && command -v llama-server >/dev/null 2>&1; then')
+                runner_lines.append('  _odysseus_llama_bin="$(command -v llama-server)"')
+                runner_lines.append('  _odysseus_llama_real="$(readlink -f "$_odysseus_llama_bin" 2>/dev/null || printf "%s" "$_odysseus_llama_bin")"')
+                runner_lines.append('  _odysseus_llama_backend="$(cat "$HOME/.config/odysseus-llama-cpp-backend" 2>/dev/null || true)"')
+                runner_lines.append('  _odysseus_llama_managed=""')
+                runner_lines.append('  case "$_odysseus_llama_bin" in "$HOME/bin/llama-server"|"$HOME/llama.cpp/"*) _odysseus_llama_managed=1 ;; esac')
+                runner_lines.append('  case "$_odysseus_llama_real" in "$HOME/bin/llama-server"|"$HOME/llama.cpp/"*) _odysseus_llama_managed=1 ;; esac')
+                runner_lines.append('  if [ -n "$_odysseus_llama_managed" ] && [ "$_odysseus_llama_backend" != "cuda" ]; then')
+                runner_lines.append('    echo "[odysseus] CUDA llama.cpp build requested, but cached llama-server is ${_odysseus_llama_backend:-unmarked}; rebuilding."')
+                runner_lines.append('    rm -f "$HOME/bin/llama-server" "$HOME/.config/odysseus-llama-cpp-backend"')
+                runner_lines.append('    rm -rf "$HOME/llama.cpp/build" "$HOME/llama.cpp/build-vulkan"')
+                runner_lines.append('    hash -r')
+                runner_lines.append('  fi')
+                runner_lines.append('fi')
                 runner_lines.append('if [ -d /data/data/com.termux ]; then')
                 runner_lines.append('  # Termux: no native build — use the Python bindings (CPU).')
                 runner_lines.append('  if ! python3 -c "import llama_cpp" 2>/dev/null; then')
@@ -1526,7 +1541,7 @@ def setup_cookbook_routes() -> APIRouter:
                 runner_lines.append('elif ! command -v llama-server &>/dev/null; then')
                 runner_lines.append('  echo "Native llama-server not found — building from source (one-time, may take a few minutes)..."')
                 runner_lines.append('  mkdir -p ~/bin')
-                runner_lines.append('  cd ~ && [ -d llama.cpp ] || git clone --depth 1 https://github.com/ggml-org/llama.cpp')
+                runner_lines.append('  cd ~ && { [ -f llama.cpp/CMakeLists.txt ] || git clone --depth 1 https://github.com/ggml-org/llama.cpp llama.cpp; }')
                 # Build with the right accelerator: Metal on macOS (llama.cpp
                 # enables it automatically, no flag), CUDA on Linux when present,
                 # else a plain CPU build. nproc is Linux-only — fall back to
@@ -1541,7 +1556,8 @@ def setup_cookbook_routes() -> APIRouter:
                 # explicit so the binary is optimized (Metal auto-enables on macOS).
                 runner_lines.append('    cd ~/llama.cpp && rm -rf build && cmake -B build -DCMAKE_BUILD_TYPE=Release \\')
                 runner_lines.append('      && cmake --build build -j"$NPROC" --target llama-server \\')
-                runner_lines.append('      && ln -sf ~/llama.cpp/build/bin/llama-server ~/bin/llama-server')
+                runner_lines.append('      && ln -sf ~/llama.cpp/build/bin/llama-server ~/bin/llama-server \\')
+                runner_lines.append('      && mkdir -p ~/.config && printf "metal\\n" > ~/.config/odysseus-llama-cpp-backend')
                 runner_lines.append('  else')
                 _append_llama_cpp_linux_accel_build_lines(runner_lines)
                 runner_lines.append('  fi')
