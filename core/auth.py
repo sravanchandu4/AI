@@ -4,12 +4,14 @@ Config stored in data/auth.json. Uses bcrypt directly.
 """
 
 import enum
+import fcntl
 import json
 import os
 import secrets
 import threading
 import time
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
@@ -112,6 +114,10 @@ class AuthManager:
         # Guards the first-run setup check-and-write so concurrent requests
         # cannot both observe is_configured==False and both create admin accounts.
         self._setup_lock = threading.Lock()
+        # Path for the inter-process file lock (fcntl.flock).  Shared across
+        # all uvicorn workers so first-admin bootstrap and auth.json mutations
+        # are serialised across processes, not just threads within one worker.
+        self._ipc_lock_path = auth_path + ".lock"
         self._load()
         self._load_sessions()
         self._migrate_single_user()
@@ -259,9 +265,28 @@ class AuthManager:
     # Account management
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _interprocess_auth_lock(self):
+        """Acquire an exclusive inter-process file lock on auth.json.
+
+        Uses fcntl.flock so the kernel releases the lock automatically
+        when the process exits — a crash cannot leave a stale lock.
+        """
+        # Open in read-write mode; create the lock file if it doesn't exist.
+        fd = os.open(self._ipc_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
     def setup(self, username: str, password: str) -> bool:
         """First-run admin setup. Only works if no users exist."""
-        with self._setup_lock:
+        with self._interprocess_auth_lock(), self._setup_lock:
+            # Reload from disk so we see what another worker may have
+            # written since our last _load().
+            self._load()
             if self.is_configured:
                 return False
             return self.create_user(username, password, is_admin=True)
@@ -287,6 +312,133 @@ class AuthManager:
             }
             self._save()
         logger.info(f"Created user '{username}' (admin={is_admin})")
+        return True
+
+    def get_user_by_oidc(self, sub: str, issuer: str) -> Optional[str]:
+        """Find a username by OIDC (sub, issuer) pair. Returns None if no match."""
+        for username, data in self.users.items():
+            if data.get("oidc_sub") == sub and data.get("oidc_issuer") == issuer:
+                return username
+        return None
+
+    def create_user_oidc(self, username: str, sub: str, issuer: str, email: str = "",
+                         is_admin: bool = False) -> Optional[str]:
+        """Create a passwordless user linked to an OIDC identity.
+
+        Returns the final username (may differ from *username* if a local
+        password user already owns that name), or ``None`` when creation
+        fails (e.g. all candidate usernames collide with different OIDC
+        identities).
+
+        OIDC users have no password hash — they can only authenticate
+        through the OIDC flow. An existing OIDC user with the same
+        (sub, issuer) is returned as-is (idempotent).
+
+        When OIDC is the only auth path (no password admin exists) or
+        OIDC_ADMIN_GROUPS is unset, the first OIDC user becomes admin
+        by default to prevent zero-admin lockout.  Set
+        OIDC_FIRST_USER_IS_ADMIN=false to disable this bootstrap.
+        """
+        username = username.strip().lower()
+        if not username:
+            return None
+        if username in RESERVED_USERNAMES:
+            logger.warning("Refused OIDC user with reserved username '%s'", username)
+            return None
+
+        with self._interprocess_auth_lock(), self._config_lock:
+            # Reload from disk so we see what another process (or the
+            # local-setup path) may have written since our last _load().
+            self._load()
+
+            if "users" not in self._config:
+                self._config["users"] = {}
+            users = self._config["users"]
+
+            # Idempotent: same identity already exists (inside lock so
+            # two concurrent callbacks for the same OIDC identity cannot
+            # both observe an empty user map and create duplicate entries).
+            for uname, data in users.items():
+                if data.get("oidc_sub") == sub and data.get("oidc_issuer") == issuer:
+                    return uname
+
+            # Bootstrap: if no users exist yet, OIDC_ADMIN_GROUPS is
+            # unset, and OIDC_FIRST_USER_IS_ADMIN isn't explicitly false,
+            # make the first OIDC user an admin.  The check is inside the
+            # inter-process + process-local locks so two workers (or a
+            # concurrent local setup) cannot both observe an empty user
+            # map and both persist as admin.
+            if not is_admin:
+                first_user_admin = os.getenv("OIDC_FIRST_USER_IS_ADMIN", "true").lower() != "false"
+                oidc_admin_groups = os.getenv("OIDC_ADMIN_GROUPS", "").strip()
+                if first_user_admin and not users and not oidc_admin_groups:
+                    is_admin = True
+                    logger.info(
+                        "First OIDC user '%s' promoted to admin (bootstrap, "
+                        "no OIDC_ADMIN_GROUPS configured). "
+                        "Set OIDC_FIRST_USER_IS_ADMIN=false to opt out.",
+                        username,
+                    )
+
+            # If the requested username is taken by a *different* identity
+            # (another OIDC user or a local password user), find a free
+            # slot by appending a numeric suffix.
+            base = username
+            candidate = username
+            suffix = 1
+            while candidate in users:
+                suffix += 1
+                candidate = f"{base}{suffix}"
+                if suffix > 100:  # safety valve
+                    logger.error("OIDC username collision loop for '%s'", username)
+                    return None
+
+            users[candidate] = {
+                "password_hash": None,
+                "created": time.time(),
+                "is_admin": is_admin,
+                "privileges": dict(ADMIN_PRIVILEGES if is_admin else DEFAULT_PRIVILEGES),
+                "oidc_sub": sub,
+                "oidc_issuer": issuer,
+                "oidc_email": email,
+            }
+            self._save()
+
+        logger.info(
+            "Created OIDC user '%s' (sub=%s issuer=%s admin=%s)",
+            candidate, sub, issuer, is_admin,
+        )
+        return candidate
+
+    def is_oidc_user(self, username: str) -> bool:
+        """Return True when *username* was created via OIDC (has no password)."""
+        user = self.users.get(username.strip().lower(), {})
+        return bool(user.get("oidc_sub"))
+
+    def set_oidc_user_admin(self, username: str, is_admin: bool) -> bool:
+        """Set (or clear) admin status for an OIDC user.
+
+        Called on every OIDC login so admin follows the IdP's group
+        membership.  Returns ``False`` if the user doesn't exist or is
+        not an OIDC user (password-account admins must be managed manually).
+        """
+        username = username.strip().lower()
+        user = self.users.get(username, {})
+        if not user.get("oidc_sub"):
+            return False  # not an OIDC user — don't touch
+        if user.get("is_admin") == is_admin:
+            return True   # no change needed
+        with self._config_lock:
+            self._config["users"][username]["is_admin"] = is_admin
+            if is_admin:
+                self._config["users"][username]["privileges"] = dict(ADMIN_PRIVILEGES)
+            else:
+                self._config["users"][username]["privileges"] = dict(DEFAULT_PRIVILEGES)
+            self._save()
+        logger.info(
+            "OIDC user '%s' admin=%s (synced from IdP group membership)",
+            username, is_admin,
+        )
         return True
 
     def delete_user(self, username: str, requesting_user: str) -> bool:
@@ -377,10 +529,19 @@ class AuthManager:
         return self.users.get(username, {}).get("is_admin", False)
 
     def list_users(self) -> List[Dict[str, Any]]:
-        return [
-            {"username": u, "is_admin": d.get("is_admin", False), "privileges": self.get_privileges(u)}
-            for u, d in self.users.items()
-        ]
+        result = []
+        for u, d in self.users.items():
+            entry = {
+                "username": u,
+                "is_admin": d.get("is_admin", False),
+                "privileges": self.get_privileges(u),
+            }
+            if d.get("oidc_sub"):
+                entry["oidc"] = True
+                entry["oidc_issuer"] = d.get("oidc_issuer", "")
+                entry["oidc_email"] = d.get("oidc_email", "")
+            result.append(entry)
+        return result
 
     def get_privileges(self, username: str) -> Dict[str, Any]:
         """Get privileges for a user. Admins get all privileges."""
@@ -476,7 +637,10 @@ class AuthManager:
         username = username.strip().lower()
         if username not in self.users:
             return False
-        if not _verify_password(current_password, self.users[username]["password_hash"]):
+        pw_hash = self.users[username].get("password_hash")
+        if pw_hash is None:
+            return False  # OIDC-only user — password changes must go through the IdP
+        if not _verify_password(current_password, pw_hash):
             return False
         with self._config_lock:
             self._config["users"][username]["password_hash"] = _hash_password(new_password)
@@ -576,7 +740,10 @@ class AuthManager:
         username = username.strip().lower()
         if username not in self.users:
             return False
-        return _verify_password(password, self.users[username]["password_hash"])
+        pw_hash = self.users[username].get("password_hash")
+        if pw_hash is None:
+            return False  # OIDC-only user — no password set
+        return _verify_password(password, pw_hash)
 
     def create_session(self, username: str, password: str) -> Optional[str]:
         """Verify credentials and return a session token, or None."""
