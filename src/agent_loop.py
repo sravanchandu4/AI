@@ -2027,6 +2027,8 @@ async def stream_agent_loop(
     approved_plan: Optional[str] = None,
     tool_policy: Optional[ToolPolicy] = None,
     workspace: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+    verbosity: Optional[str] = None,
     forced_tools: Optional[Set[str]] = None,
     uploaded_files: Optional[List[Dict]] = None,
     _is_teacher_run: bool = False,
@@ -2679,6 +2681,8 @@ async def stream_agent_loop(
             tools=all_tool_schemas if all_tool_schemas else None,
             timeout=agent_stream_timeout,
             session_id=session_id,
+            reasoning_effort=reasoning_effort,
+            verbosity=verbosity,
         ):
             if not _round_first_event_logged:
                 _round_first_event_logged = True
