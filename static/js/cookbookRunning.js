@@ -799,7 +799,7 @@ export function _addTask(sessionId, name, type, payload) {
   const remoteServerKey = (payload && payload.remote_server_key) || '';
   const remoteServerName = (payload && payload.remote_server_name) || '';
   const sshPort = (payload && payload.ssh_port) || _getPort(remoteServerKey || remoteHost) || '';
-  const platform = (payload && payload.platform) || _getPlatform(remoteServerKey || remoteHost) || '';
+  const platform = (payload && payload.platform) || _getPlatform(remoteServerKey || remoteHost) || (!remoteHost ? (_envState.hostPlatform || '') : '');
   // Serving a model supersedes its finished download — clear the matching
   // finished download card (covers serving directly from the Serve tab, not just
   // via the download card's "Serve →" button).
@@ -879,6 +879,107 @@ function _animateOutThenRemove(el, sessionId) {
   setTimeout(() => _removeTask(sessionId), 360);
 }
 
+function _refreshActiveTaskCount() {
+  const tasks = _loadTasks();
+  const activeCount = tasks.filter(t =>
+    t.status === 'running' || t.status === 'queued' || _downloadOutputLooksActive(t)
+  ).length;
+  const countEl = document.querySelector('#running-count');
+  if (countEl) countEl.textContent = activeCount;
+  const runTab = document.querySelector('.cookbook-tab[data-backend="Running"]');
+  if (runTab) {
+    const errCount = tasks.filter(t => t.status === 'error' || t.status === 'crashed').length;
+    const activeCountHtml = activeCount ? ` <span class="cookbook-tab-count">${activeCount}</span>` : '';
+    runTab.innerHTML = `Active${activeCountHtml}${errCount ? '<span class="cookbook-tab-error-dot"></span>' : ''}`;
+  }
+}
+
+function _applyStoppedTaskCard(el, task) {
+  const badge = el.querySelector('.cookbook-task-status');
+  if (badge) {
+    badge.textContent = _statusLabel('stopped', task.type);
+    badge.className = 'cookbook-task-status cookbook-task-stopped';
+  }
+  el.dataset.status = 'stopped';
+  const pre = el.querySelector('.cookbook-output-pre');
+  const output = pre?.textContent || task.output || '';
+  const stamped = task.type === 'download' && !output.includes('DOWNLOAD_STOPPED')
+    ? (output.trimEnd() ? output.trimEnd() + '\n\n' : '') + 'DOWNLOAD_STOPPED'
+    : output;
+  if (pre && stamped !== output) pre.textContent = stamped;
+  _updateTask(task.sessionId, { status: 'stopped', _userStopped: true, output: stamped || output });
+  const wave = el.querySelector('.cookbook-task-wave');
+  if (wave) wave.style.display = 'none';
+  const uptime = el.querySelector('.cookbook-task-uptime');
+  if (uptime) {
+    uptime.style.display = 'none';
+    if (el._uptimeInterval) {
+      clearInterval(el._uptimeInterval);
+      el._uptimeInterval = null;
+    }
+  }
+  const startNow = el.querySelector('.cookbook-task-start-now');
+  if (startNow) startNow.style.display = 'none';
+  const check = el.querySelector('.cookbook-task-check');
+  if (check) check.style.display = '';
+  _refreshActiveTaskCount();
+}
+
+async function _executeTaskStop(el, task) {
+  if (el._abort) el._abort.abort();
+  const badge = el.querySelector('.cookbook-task-status');
+  if (badge) {
+    badge.textContent = 'stopping...';
+    badge.className = 'cookbook-task-status cookbook-task-stopping';
+  }
+  _updateTask(task.sessionId, { _userStopped: true });
+  const outputText = el.querySelector('.cookbook-output-pre')?.textContent || task.output || '';
+  if (task.type === 'serve' && task.payload) {
+    _removeEndpointByUrl(_endpointUrlForTask(task, outputText));
+  }
+  const ollamaUnload = _ollamaUnloadCommand(task, outputText);
+  if (ollamaUnload) {
+    try {
+      await fetch('/api/shell/exec', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: ollamaUnload }),
+      });
+    } catch {}
+  }
+  try {
+    const result = await _stopCookbookSession(task);
+    return !!(result && result.ok);
+  } catch {
+    return false;
+  }
+}
+
+async function _onTaskStop(el, task, { removeAfter = false } = {}) {
+  const wasRunning = task.status === 'running';
+  const badge = el.querySelector('.cookbook-task-status');
+  const stopOk = await _executeTaskStop(el, task);
+  if (!stopOk) {
+    try { uiModule.showToast('Stop failed — download may still be running in the background', 'error'); } catch (_) {}
+    if (wasRunning) {
+      if (badge) {
+        badge.textContent = _statusLabel('running', task.type);
+        badge.className = 'cookbook-task-status cookbook-task-running';
+      }
+      el.dataset.status = 'running';
+      _updateTask(task.sessionId, { _userStopped: false, status: 'running' });
+      _reconnectTask(el, task);
+    }
+    return false;
+  }
+  if (removeAfter) {
+    _animateOutThenRemove(el, task.sessionId);
+  } else {
+    _applyStoppedTaskCard(el, task);
+  }
+  return true;
+}
+
 // ── tmux / Windows session commands ──
 
 export function _tmuxCmd(task, tmuxArgs) {
@@ -914,9 +1015,9 @@ function _winSessionCmd(task, tmuxArgs) {
     return _winPowerShellCmd(task, ps);
   }
   if (tmuxArgs.includes('send-keys') && tmuxArgs.includes('C-c')) {
-    const ps = host
-      ? `$p = Get-Content '${sd}\\${sid}.pid' -ErrorAction SilentlyContinue; if ($p) { Stop-Process -Id $p -ErrorAction SilentlyContinue }`
-      : `$p = Get-Content (Join-Path $env:TEMP 'odysseus-tmux\\${sid}.pid') -ErrorAction SilentlyContinue; if ($p) { Stop-Process -Id $p -ErrorAction SilentlyContinue }`;
+    // No cross-process Ctrl-C on Windows — tree-kill is the only reliable
+    // interrupt. Downloads resume from the HF cache's .incomplete blobs.
+    const ps = _winSessionStopTreeOnlyPs(task);
     return _winPowerShellCmd(task, ps);
   }
   return host ? `ssh ${pf}${host} 'tmux ${tmuxArgs}' 2>/dev/null` : `tmux ${tmuxArgs} 2>/dev/null`;
@@ -949,13 +1050,46 @@ export function _tmuxGracefulKill(task) {
   return `tmux send-keys -t ${task.sessionId} C-c 2>/dev/null; sleep 2; tmux kill-session -t ${task.sessionId} 2>/dev/null`;
 }
 
+function _winSessionStopTreeOnlyPs(task) {
+  const host = task.remoteHost;
+  const sd = host ? '$env:TEMP\\odysseus-sessions' : '$env:TEMP\\odysseus-tmux';
+  const sid = task.sessionId;
+  const stopTree = `function Stop-Tree([int]$Id) { Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $Id) -ErrorAction SilentlyContinue | ForEach-Object { Stop-Tree ([int]$_.ProcessId) }; Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue }`;
+  return host
+    ? `${stopTree}; $p = Get-Content '${sd}\\${sid}.pid' -ErrorAction SilentlyContinue; if ($p -match '^\\d+$') { Stop-Tree ([int]$p) }`
+    : `${stopTree}; $p = Get-Content (Join-Path $env:TEMP 'odysseus-tmux\\${sid}.pid') -ErrorAction SilentlyContinue; if ($p -match '^\\d+$') { Stop-Tree ([int]$p) }`;
+}
+
+async function _stopCookbookSession(task) {
+  const repoId = task?.payload?.repo_id || task?.payload?.repoId || '';
+  const body = {
+    session_id: task.sessionId,
+    remote_host: task.remoteHost || '',
+    ssh_port: _getPort(task) || '',
+    platform: task.platform || _getPlatform(task) || '',
+  };
+  if (repoId) body.repo_id = repoId;
+  try {
+    const r = await fetch('/api/cookbook/stop-session', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) return { ok: false };
+    return await r.json();
+  } catch {
+    return { ok: false };
+  }
+}
+
 // Force-kill escalation: SIGKILL the tmux pane's owning PID and any children,
 // then nuke the session. Use AFTER the graceful kill when the process is
 // still detected — vLLM sometimes ignores SIGINT during model init, and a
 // stuck CUDA context can survive `tmux kill-session` alone.
 export function _tmuxForceKill(task) {
   if (_isWindows(task)) {
-    // Windows graceful path already does Stop-Process -Force, so the same
+    // Windows graceful path already uses taskkill /F /T, so the same
     // command serves as the "force" variant.
     return _tmuxGracefulKill(task);
   }
@@ -1271,6 +1405,9 @@ export async function _syncFromServer() {
     }
     localStorage.setItem(TASKS_KEY, JSON.stringify(merged.map(_redactTaskForStorage)));
 
+    if (state.env && state.env.hostPlatform) {
+      _envState.hostPlatform = state.env.hostPlatform;
+    }
     if (state.env) {
       // The active server selection (remoteHost + its env/path/platform) is a
       // per-device, live choice. NEVER let the server's stored copy overwrite
@@ -1366,16 +1503,32 @@ async function _retryDownload(name, payload, replaceSessionId = '') {
     }
     if (replaceSessionId) {
       const tasks = _loadTasks();
-      const task = tasks.find(t => t.sessionId === replaceSessionId);
-      if (task) {
-        task.id = data.session_id;
-        task.sessionId = data.session_id;
-        task.status = 'running';
-        task.output = '';
-        task.ts = Date.now();
-        task.payload = _payload;
-        task._retrying = false;
-        _saveTasks(tasks);
+      const idx = tasks.findIndex(t => t.sessionId === replaceSessionId);
+      if (idx >= 0) {
+        const oldSessionId = replaceSessionId;
+        const updated = {
+          ...tasks[idx],
+          id: data.session_id,
+          sessionId: data.session_id,
+          status: 'running',
+          output: '',
+          ts: Date.now(),
+          payload: _payload,
+          _retrying: false,
+        };
+        // Tombstone the superseded session so cross-device sync cannot merge the
+        // old row back in (Restart looked like it added a second card).
+        _tombstoneTask(oldSessionId);
+        const dedupeKey = _downloadDedupeKey(updated);
+        const next = tasks.filter((t, i) => {
+          if (i === idx) return false;
+          if (!dedupeKey || t.type !== 'download' || _downloadDedupeKey(t) !== dedupeKey) return true;
+          if (['running', 'queued'].includes(t.status || '')) return true;
+          _tombstoneTask(t.sessionId);
+          return false;
+        });
+        next.push(updated);
+        _saveTasks(next);
         _soloExpandTaskId = data.session_id;
         _renderRunningTab();
         _startBackgroundMonitor();
@@ -2339,6 +2492,14 @@ export function _renderRunningTab() {
         if (task.status !== 'running' && task.status !== 'queued') {
           items.push({ group: 'run', label: 'Reconnect tmux', action: 'reconnect' });
         }
+        if (task.status === 'running') {
+          items.push({
+            group: 'run',
+            label: task.type === 'download' ? 'Stop download' : 'Stop',
+            action: 'stop',
+            tooltip: 'Stop the session but keep this row — use Restart to resume or clear when done',
+          });
+        }
         items.push({ group: 'run', label: 'Restart', action: 'retry' });
         // ── Edit section ────────────────────────────────────────────
         // Merged "Edit & relaunch" — opens the structured serve panel
@@ -2445,18 +2606,20 @@ export function _renderRunningTab() {
         // matching model-endpoint, THEN animates the task card out.
         // Just "Remove" hid that it stops the live serve too.
         // ── Danger section ──────────────────────────────────────────
-        const _isLive = task.type === 'serve' && ['running', 'ready', 'loading', 'warming', 'starting'].includes(task.status || '');
+        const _isLiveServe = task.type === 'serve' && ['running', 'ready', 'loading', 'warming', 'starting'].includes(task.status || '');
+        const _isActive = _isLiveServe || (task.status === 'running' && task.type === 'download');
         items.push({
           group: 'danger',
-          label: _isLive ? 'Stop and remove' : 'Remove',
+          label: _isActive ? 'Stop and remove' : 'Remove',
           action: 'kill',
-          tooltip: _isLive
-            ? 'Kill the live tmux session, deregister the chat endpoint, and remove this row'
-            : 'Remove this row',
+          tooltip: _isActive
+            ? 'Stop the session and remove this row from the list'
+            : 'Remove this row from the list',
           danger: true,
         });
-        // Cancel = mobile-only dismiss item. Same pattern as the email kebab.
-        items.push({ group: 'danger', label: 'Cancel', action: 'cancel', mobileOnly: true, custom: () => {} });
+        // Mobile-only menu dismiss — label "Close menu" so it is not confused
+        // with stopping a live download (Stop / Stop download sit above).
+        items.push({ group: 'danger', label: 'Close menu', action: 'cancel', mobileOnly: true, custom: () => {} });
 
         const _MENU_ICONS = {
           'start-now': '<polygon points="6 4 20 12 6 20 6 4"/>',
@@ -2572,50 +2735,26 @@ export function _renderRunningTab() {
       _reconnectTask(el, task);
     });
 
-    // Wire stop
+    // Wire stop — kills the session but keeps the row (stopped badge + clear pill).
     el.querySelector('.cookbook-task-action-stop').addEventListener('click', async () => {
-      // Abort the reconnect loop before sending kill so that a DOWNLOAD_FAILED
-      // marker written by the shell wrapper (on SIGINT/non-zero exit) cannot
-      // trigger an auto-retry after a manual stop.
-      if (el._abort) el._abort.abort();
-      const badge = el.querySelector('.cookbook-task-status');
-      if (badge) { badge.textContent = 'stopping...'; badge.className = 'cookbook-task-status cookbook-task-stopping'; }
-      el.dataset.status = 'stopped';
-      _updateTask(task.sessionId, { _userStopped: true });
-      const outputText = el.querySelector('.cookbook-output-pre')?.textContent || task.output || '';
-      // Drop the model endpoint so the picker stops listing it.
-      if (task.type === 'serve' && task.payload) {
-        _removeEndpointByUrl(_endpointUrlForTask(task, outputText));
-      }
-      const ollamaUnload = _ollamaUnloadCommand(task, outputText);
-      if (ollamaUnload) {
-        try {
-          await fetch('/api/shell/exec', {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ command: ollamaUnload }),
-          });
-        } catch {}
-      }
-      // Gracefully stop (C-c, then kill the session) so it's fully down...
-      try {
-        await fetch('/api/shell/exec', {
-          method: 'POST', credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command: _tmuxGracefulKill(task) }),
-        });
-      } catch {}
-      // ...then smoothly fade/slide the card out and auto-remove it — no manual
-      // ⋮ → Remove needed.
-      _animateOutThenRemove(el, task.sessionId);
+      await _onTaskStop(el, task, { removeAfter: false });
     });
 
-    // Wire kill — awaits the SSH/tmux kill and verifies the session is
-    // actually gone before removing the row. Previously fire-and-forget,
-    // which meant a failed kill (wrong remoteHost, SSH error, tmux server
-    // already exited) silently left the live serve running while the
-    // row disappeared from the UI.
+    // Wire kill — running tasks: stop then dismiss; finished/stopped: remove only.
     el.querySelector('.cookbook-task-action-kill').addEventListener('click', async () => {
+      const _isLiveServe = task.type === 'serve' && ['running', 'ready', 'loading', 'warming', 'starting'].includes(task.status || '');
+      const _isActive = _isLiveServe || task.status === 'running';
+      if (_isActive) {
+        await _onTaskStop(el, task, { removeAfter: true });
+        return;
+      }
+      // Inactive download rows are UI history only — the session is already dead.
+      // stop-session with repo_id would mark the model user-stopped and kill any
+      // newer Restart of the same repo (duplicate-card cleanup scenario).
+      if (task.type === 'download') {
+        _animateOutThenRemove(el, task.sessionId);
+        return;
+      }
       const outputText = el.querySelector('.cookbook-output-pre')?.textContent || task.output || '';
       const isLive = task.type === 'serve' && ['running', 'ready', 'loading', 'warming', 'starting'].includes(task.status || '');
       const ollamaUnload = _ollamaUnloadCommand(task, outputText);
@@ -2630,31 +2769,22 @@ export function _renderRunningTab() {
       }
       let killOk = true;
       try {
-        const r = await fetch('/api/shell/exec', {
-          method: 'POST', credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command: _tmuxGracefulKill(task) }),
-        });
-        if (r.ok) {
-          const out = await r.json();
-          // Don't trust exit_code alone — tmux kill returns 0 even when
-          // there was nothing to kill. Verify the session is actually gone.
-          if (task.sessionId && isLive) {
-            try {
-              const probe = await fetch('/api/shell/exec', {
-                method: 'POST', credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ command: _tmuxCmd(task, `has-session -t ${task.sessionId}`) }),
-              });
-              if (probe.ok) {
-                const pj = await probe.json();
-                // has-session exits 0 when session STILL exists; non-zero = gone.
-                if ((pj.exit_code || 0) === 0) killOk = false;
-              }
-            } catch (_) { /* probe best-effort; trust kill */ }
-          }
-        } else {
-          killOk = false;
+        const result = await _stopCookbookSession(task);
+        killOk = !!(result && result.ok);
+        // tmux kill returns 0 even when there was nothing to kill — verify
+        // live serves are actually gone before removing the row.
+        if (killOk && task.sessionId && isLive && !_isWindows(task)) {
+          try {
+            const probe = await fetch('/api/shell/exec', {
+              method: 'POST', credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ command: _tmuxCmd(task, `has-session -t ${task.sessionId}`) }),
+            });
+            if (probe.ok) {
+              const pj = await probe.json();
+              if ((pj.exit_code || 0) === 0) killOk = false;
+            }
+          } catch (_) { /* probe best-effort; trust stop-session */ }
         }
       } catch (_) { killOk = false; }
       if (!killOk) {
@@ -3175,9 +3305,24 @@ async function _reconnectTask(el, task) {
               if (lastSpeed) text += ` · ${lastSpeed}`;
               badge.textContent = text;
               badge.className = 'cookbook-task-status cookbook-task-running';
+            } else if (lastPct != null && parseInt(lastPct, 10) < 100) {
+              // Pipe-friendly downloader (hf_download.py) emits per-file
+              // "NN%|" lines with no aggregate; the current file's percent
+              // is the best live signal (GGUF repos are one big file).
+              let text = `${lastPct}%`;
+              if (lastSpeed) text += ` · ${lastSpeed}`;
+              badge.textContent = text;
+              badge.className = 'cookbook-task-status cookbook-task-running';
             } else if (completed > 0 && completed >= totalFiles) {
               badge.textContent = 'finishing';
               badge.className = 'cookbook-task-status cookbook-task-running';
+            }
+            if (snapshot.includes('DOWNLOAD_STOPPED')) {
+              badge.textContent = _statusLabel('stopped', task.type);
+              badge.className = 'cookbook-task-status cookbook-task-stopped';
+              _updateTask(task.sessionId, { status: 'stopped', _userStopped: true });
+              el.dataset.status = 'stopped';
+              break;
             }
             if (snapshot.includes('DOWNLOAD_FAILED')) {
               // The wrapper prints DOWNLOAD_FAILED but exits 0, and per-file
@@ -3189,7 +3334,7 @@ async function _reconnectTask(el, task) {
               const _accessDenied = /Access to model.*is restricted|gated repo|GatedRepoError|401 Unauthorized|403 Forbidden|not in the authorized list|awaiting a review|must (?:be authenticated|have access)/i.test(snapshot);
               const _dlKey = task.payload?.repo_id || task.name;
               const _dlN = _dlRetryCount.get(_dlKey) || 0;
-              if (!controller.signal.aborted && !_accessDenied && task.type === 'download' && task.payload && _dlN < _DL_MAX_AUTO_RETRY) {
+              if (!controller.signal.aborted && !task._userStopped && !_accessDenied && task.type === 'download' && task.payload && _dlN < _DL_MAX_AUTO_RETRY) {
                 // Auto-retry: kill the dead session and re-launch (resumes from
                 // the cached .incomplete files) after a short delay.
                 _dlRetryCount.set(_dlKey, _dlN + 1);
@@ -3197,15 +3342,15 @@ async function _reconnectTask(el, task) {
                 badge.className = 'cookbook-task-status cookbook-task-running';
                 uiModule.showToast(`Download interrupted — retrying (${_dlN + 1}/${_DL_MAX_AUTO_RETRY}), resumes where it stopped…`, 6000);
                 const _p = task.payload, _nm = task.name;
+                const _retrySid = task.sessionId;
                 try {
                   await fetch('/api/shell/exec', {
                     method: 'POST', credentials: 'same-origin',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ command: _tmuxCmd(task, `kill-session -t ${task.sessionId}`) }),
+                    body: JSON.stringify({ command: _tmuxCmd(task, `kill-session -t ${_retrySid}`) }),
                   });
                 } catch {}
-                _removeTask(task.sessionId);
-                setTimeout(() => { _retryDownload(_nm, _p); }, 8000);
+                setTimeout(() => { _retryDownload(_nm, _p, _retrySid); }, 8000);
                 break;
               }
               // Out of auto-retries (or not a download) — surface the error; the
@@ -3589,7 +3734,8 @@ export async function _selfHealStaleTasks(opts = {}) {
   const tasks = _loadTasks();
   const candidates = tasks.filter(t => {
     if (t.type !== 'download') return false;
-    if (!['done', 'error', 'crashed', 'stopped'].includes(t.status)) return false;
+    if (t._userStopped) return false;
+    if (!['done', 'error', 'crashed'].includes(t.status)) return false;
     if (!t.sessionId || String(t.sessionId).startsWith('queue-')) return false;
     // Finished downloads with strong completion markers (DOWNLOAD_OK or HF
     // /snapshots/ resolution) are demonstrably done — do not flip them back
@@ -3780,7 +3926,9 @@ async function _pollBackgroundStatus() {
           if (nextStatus === 'done' && task.payload?._dep) completedDeps.push(task);
         }
         if ((live.status === 'running' || live.status === 'ready') && task.status !== live.status) {
-          updates.status = live.status === 'ready' ? 'ready' : 'running';
+          if (!task._userStopped) {
+            updates.status = live.status === 'ready' ? 'ready' : 'running';
+          }
         }
         if (live.progress && live.progress !== task.progress) updates.progress = live.progress;
         if (live.exit_code != null && live.exit_code !== task.exit_code) updates.exit_code = live.exit_code;
